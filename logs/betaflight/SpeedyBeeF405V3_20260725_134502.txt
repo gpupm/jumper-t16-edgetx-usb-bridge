@@ -1,0 +1,182 @@
+﻿Betaflight backup from COM4 at 2026-07-25T13:45:04.3944947+02:00
+Initial:
+
+Entering CLI Mode, type 'exit' to return, or 'help'
+
+# 
+===== version =====
+version
+# Betaflight / SPEEDYBEEF405V3 (SBF4) 4.3.2 Apr  7 2023 / 03:15:27 (f156481e9) MSP API: 1.44
+
+# 
+===== status =====
+status
+MCU F40X Clock=168MHz (PLLP-HSE), Vref=3.27V, Core temp=56degC
+Stack size: 2048, Stack address: 0x1000fff0
+Configuration: CONFIGURED, size: 3891, max available: 16384
+Devices detected: SPI:1, I2C:2
+Gyros detected: gyro 1 locked dma
+GYRO=BMI270, ACC=BMI270, BARO=DPS310, MAG=QMC5883
+OSD: MAX7456
+System Uptime: 663 seconds, Current Time: 2026-07-25T11:45:05.065+00:00
+CPU:19%, cycle time: 317, GYRO rate: 3154, RX rate: 15, System rate: 9
+Voltage: 8 * 0.01V (0S battery - NOT PRESENT)
+I2C Errors: 0
+SD card: Startup failed
+Arming disable flags: RXLOSS CLI MSP GPS
+
+# 
+===== serial =====
+serial
+serial 20 1 115200 57600 0 115200
+serial 0 0 115200 57600 0 115200
+serial 1 64 115200 57600 0 115200
+serial 2 0 115200 57600 0 115200
+serial 3 1 115200 57600 0 115200
+serial 4 0 115200 57600 0 115200
+serial 5 2 115200 57600 0 115200
+
+# 
+===== feature =====
+feature
+Enabled: INFLIGHT_ACC_CAL RX_SERIAL SOFTSERIAL GPS TELEMETRY RSSI_ADC OSD AIRMODE ANTI_GRAVITY 
+
+# 
+===== get serialrx_provider =====
+get serialrx_provider
+serialrx_provider = CRSF
+Allowed values: SPEK1024, SPEK2048, SBUS, SUMD, SUMH, XB-B, XB-B-RJ01, IBUS, JETIEXBUS, CRSF, SRXL, CUSTOM, FPORT, SRXL2, GHST
+Default value: SBUS
+
+# 
+===== get receiver =====
+get receiver
+###ERROR IN get: INVALID NAME###
+
+# 
+===== get aux =====
+get aux
+max_aux_channels = 14
+Allowed range: 0 - 14
+
+# 
+===== diff all =====
+diff all
+
+# version
+# Betaflight / SPEEDYBEEF405V3 (SBF4) 4.3.2 Apr  7 2023 / 03:15:27 (f156481e9) MSP API: 1.44
+
+# start the command batch
+batch start
+
+# reset configuration to default settings
+defaults nosave
+
+board_name SPEEDYBEEF405V3
+mcu_id 0031002f3133470738373034
+signature 
+
+# feature
+feature INFLIGHT_ACC_CAL
+feature GPS
+feature RSSI_ADC
+
+# serial
+serial 4 0 115200 57600 0 115200
+serial 5 2 115200 57600 0 115200
+
+# beacon
+beacon RX_LOST
+
+# aux
+aux 0 0 0 900 1200 0 0
+aux 1 1 1 1400 1625 0 0
+aux 2 2 1 900 1100 0 0
+aux 3 6 1 1800 2100 0 0
+aux 4 46 5 1700 2100 0 0
+aux 5 13 6 1400 1600 0 0
+aux 6 35 6 1875 2100 0 0
+aux 7 52 6 900 1100 0 0
+
+# rxfail
+rxfail 3 a
+
+# master
+set acc_calibration = -41,-57,21,1
+set mid_rc = 1401
+set min_check = 1000
+set max_check = 1800
+set serialrx_provider = CRSF
+set rx_min_usec = 988
+set failsafe_delay = 10
+set failsafe_procedure = GPS-RESCUE
+set vbat_min_cell_voltage = 320
+set 3d_deadband_throttle = 100
+set gps_provider = UBLOX
+set gps_sbas_mode = AUTO
+set gps_auto_baud = ON
+set gps_ublox_use_galileo = ON
+set gps_set_home_point_once = ON
+set gps_rescue_initial_alt = 55
+set osd_warn_rssi = ON
+set osd_warn_link_quality = ON
+set osd_warn_rssi_dbm = ON
+set osd_vbat_pos = 2423
+set osd_rssi_pos = 2103
+set osd_link_quality_pos = 2167
+set osd_rssi_dbm_pos = 2135
+set osd_flymode_pos = 2369
+set osd_throttle_pos = 2327
+set osd_vtx_channel_pos = 181
+set osd_current_pos = 2390
+set osd_mah_drawn_pos = 2358
+set osd_gps_speed_pos = 2145
+set osd_gps_lon_pos = 18817
+set osd_gps_lat_pos = 18785
+set osd_gps_sats_pos = 2081
+set osd_home_dir_pos = 65
+set osd_home_dist_pos = 2113
+set osd_flight_dist_pos = 161
+set osd_compass_bar_pos = 300
+set osd_altitude_pos = 18561
+set osd_warnings_pos = 14600
+set osd_avg_cell_voltage_pos = 2455
+set osd_battery_usage_pos = 33015
+set osd_disarmed_pos = 2282
+set osd_total_flights_pos = 304
+set osd_stat_max_dist = ON
+set osd_stat_min_batt = OFF
+set osd_stat_min_rssi = OFF
+set osd_stat_used_mah = OFF
+set osd_stat_flight_dist = ON
+set osd_stat_total_flights = ON
+set osd_stat_total_time = ON
+set osd_stat_total_dist = ON
+
+profile 0
+
+profile 1
+
+profile 2
+
+# restore original profile selection
+profile 0
+
+rateprofile 0
+
+rateprofile 1
+
+rateprofile 2
+
+rateprofile 3
+
+rateprofile 4
+
+rateprofile 5
+
+# restore original rateprofile selection
+rateprofile 0
+
+# save configuration
+save
+# 

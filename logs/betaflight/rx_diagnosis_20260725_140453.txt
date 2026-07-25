@@ -1,0 +1,283 @@
+﻿
+===== status =====
+status
+MCU F40X Clock=168MHz (PLLP-HSE), Vref=3.27V, Core temp=58degC
+Stack size: 2048, Stack address: 0x1000fff0
+Configuration: CONFIGURED, size: 3891, max available: 16384
+Devices detected: SPI:1, I2C:2
+Gyros detected: gyro 1 locked dma
+GYRO=BMI270, ACC=BMI270, BARO=DPS310, MAG=QMC5883
+OSD: MAX7456
+System Uptime: 214 seconds, Current Time: 2026-07-25T12:04:39.835+00:00
+CPU:20%, cycle time: 316, GYRO rate: 3164, RX rate: 15, System rate: 9
+Voltage: 8 * 0.01V (0S battery - NOT PRESENT)
+I2C Errors: 0
+SD card: Startup failed
+Arming disable flags: RXLOSS CLI MSP GPS
+
+# 
+===== serial =====
+serial
+serial 20 1 115200 57600 0 115200
+serial 0 0 115200 57600 0 115200
+serial 1 64 115200 57600 0 115200
+serial 2 0 115200 57600 0 115200
+serial 3 1 115200 57600 0 115200
+serial 4 0 115200 57600 0 115200
+serial 5 2 115200 57600 0 115200
+
+# 
+===== feature =====
+feature
+Enabled: INFLIGHT_ACC_CAL RX_SERIAL SOFTSERIAL GPS TELEMETRY OSD AIRMODE ANTI_GRAVITY 
+
+# 
+===== map =====
+map
+map AETR1234
+
+# 
+===== get serialrx_provider =====
+get serialrx_provider
+serialrx_provider = CRSF
+Allowed values: SPEK1024, SPEK2048, SBUS, SUMD, SUMH, XB-B, XB-B-RJ01, IBUS, JETIEXBUS, CRSF, SRXL, CUSTOM, FPORT, SRXL2, GHST
+Default value: SBUS
+
+# 
+===== get serialrx_inverted =====
+get serialrx_inverted
+serialrx_inverted = OFF
+Allowed values: OFF, ON
+
+# 
+===== get serialrx_halfduplex =====
+get serialrx_halfduplex
+serialrx_halfduplex = OFF
+Allowed values: OFF, ON
+
+# 
+===== get crsf_use_negotiated_baud =====
+get crsf_use_negotiated_baud
+crsf_use_negotiated_baud = OFF
+Allowed values: OFF, ON
+
+# 
+===== get crsf_use_rx_snr =====
+get crsf_use_rx_snr
+crsf_use_rx_snr = OFF
+Allowed values: OFF, ON
+
+# 
+===== resource show all =====
+resource show all
+Currently active IO resource assignments:
+(reboot to update)
+--------------------
+A00: SERIAL_TX 4
+A01: SERIAL_RX 4
+A02: SERIAL_TX 2
+A03: SERIAL_RX 2
+A04: GYRO_CS 1
+A05: SPI_SCK 1
+A06: SPI_MISO 1
+A07: SPI_MOSI 1
+A08: FREE
+A09: FREE
+A10: FREE
+A11: USB
+A12: USB
+A13: SWD
+A14: SWD
+A15: SDCARD_CS
+B00: FREE
+B01: FREE
+B02: FREE
+B03: CAMERA_CONTROL
+B04: FREE
+B05: FREE
+B06: MOTOR 1
+B07: MOTOR 2
+B08: MOTOR 3
+B09: MOTOR 4
+B10: I2C_SCL 2
+B11: I2C_SDA 2
+B12: OSD_CS
+B13: SPI_SCK 2
+B14: SPI_MISO 2
+B15: SPI_MOSI 2
+C00: ADC_BATT
+C01: ADC_CURR
+C02: FREE
+C03: PINIO 1
+C04: GYRO_EXTI
+C05: BEEPER
+C06: SERIAL_TX 6
+C07: SERIAL_RX 6
+C08: LED 1
+C09: FREE
+C10: FREE
+C11: FREE
+C12: FREE
+C13: FREE
+C14: FREE
+C15: FREE
+D02: FREE
+
+Currently active Timers:
+-----------------------
+TIM1: FREE
+TIM2:
+    CH2 : CAMERA_CONTROL
+TIM3: FREE
+TIM4:
+    CH1 : MOTOR 1
+    CH2 : MOTOR 2
+    CH3 : MOTOR 3
+    CH4 : MOTOR 4
+TIM5: FREE
+TIM6: FREE
+TIM7: FREE
+TIM8: FREE
+TIM9: FREE
+TIM10: FREE
+TIM11: FREE
+TIM12: FREE
+TIM13: FREE
+TIM14: FREE
+
+Currently active DMA:
+--------------------
+DMA1 Stream 0: FREE
+DMA1 Stream 1: FREE
+DMA1 Stream 2: FREE
+DMA1 Stream 3: SPI_MISO 2
+DMA1 Stream 4: SPI_MOSI 2
+DMA1 Stream 5: FREE
+DMA1 Stream 6: TIMUP 4
+DMA1 Stream 7: FREE
+DMA2 Stream 0: ADC 1
+DMA2 Stream 1: FREE
+DMA2 Stream 2: SPI_MISO 1
+DMA2 Stream 3: SPI_MOSI 1
+DMA2 Stream 4: FREE
+DMA2 Stream 5: FREE
+DMA2 Stream 6: FREE
+DMA2 Stream 7: FREE
+
+# 
+===== diff all =====
+diff all
+
+# version
+# Betaflight / SPEEDYBEEF405V3 (SBF4) 4.3.2 Apr  7 2023 / 03:15:27 (f156481e9) MSP API: 1.44
+
+# start the command batch
+batch start
+
+# reset configuration to default settings
+defaults nosave
+
+board_name SPEEDYBEEF405V3
+mcu_id 0031002f3133470738373034
+signature 
+
+# feature
+feature INFLIGHT_ACC_CAL
+feature GPS
+
+# serial
+serial 4 0 115200 57600 0 115200
+serial 5 2 115200 57600 0 115200
+
+# beacon
+beacon RX_LOST
+
+# aux
+aux 0 0 0 1800 2100 0 0
+aux 1 1 1 900 1200 0 0
+aux 2 2 1 1300 1700 0 0
+aux 3 6 2 1800 2100 0 0
+aux 4 46 3 1800 2100 0 0
+
+# rxfail
+rxfail 3 a
+
+# master
+set acc_calibration = -41,-57,21,1
+set mid_rc = 1401
+set max_check = 1800
+set serialrx_provider = CRSF
+set rx_min_usec = 988
+set rx_max_usec = 2012
+set failsafe_delay = 10
+set failsafe_procedure = GPS-RESCUE
+set vbat_min_cell_voltage = 320
+set 3d_deadband_throttle = 100
+set gps_provider = UBLOX
+set gps_sbas_mode = AUTO
+set gps_auto_baud = ON
+set gps_ublox_use_galileo = ON
+set gps_set_home_point_once = ON
+set gps_rescue_initial_alt = 55
+set osd_warn_rssi = ON
+set osd_warn_link_quality = ON
+set osd_warn_rssi_dbm = ON
+set osd_vbat_pos = 2423
+set osd_rssi_pos = 2103
+set osd_link_quality_pos = 2167
+set osd_rssi_dbm_pos = 2135
+set osd_flymode_pos = 2369
+set osd_throttle_pos = 2327
+set osd_vtx_channel_pos = 181
+set osd_current_pos = 2390
+set osd_mah_drawn_pos = 2358
+set osd_gps_speed_pos = 2145
+set osd_gps_lon_pos = 18817
+set osd_gps_lat_pos = 18785
+set osd_gps_sats_pos = 2081
+set osd_home_dir_pos = 65
+set osd_home_dist_pos = 2113
+set osd_flight_dist_pos = 161
+set osd_compass_bar_pos = 300
+set osd_altitude_pos = 18561
+set osd_warnings_pos = 14600
+set osd_avg_cell_voltage_pos = 2455
+set osd_battery_usage_pos = 33015
+set osd_disarmed_pos = 2282
+set osd_total_flights_pos = 304
+set osd_stat_max_dist = ON
+set osd_stat_min_batt = OFF
+set osd_stat_min_rssi = OFF
+set osd_stat_used_mah = OFF
+set osd_stat_flight_dist = ON
+set osd_stat_total_flights = ON
+set osd_stat_total_time = ON
+set osd_stat_total_dist = ON
+
+profile 0
+
+profile 1
+
+profile 2
+
+# restore original profile selection
+profile 0
+
+rateprofile 0
+
+rateprofile 1
+
+rateprofile 2
+
+rateprofile 3
+
+rateprofile 4
+
+rateprofile 5
+
+# restore original rateprofile selection
+rateprofile 0
+
+# save configuration
+save
+# 

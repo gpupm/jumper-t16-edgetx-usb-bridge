@@ -1,0 +1,311 @@
+﻿#
+===== status =====
+status
+
+# 
+===== feature =====
+feature
+Enabled: INFLIGHT_ACC_CAL RX_SERIAL SOFTSERIAL GPS TELEMETRY OSD AIRMODE ANTI_GRAVITY 
+
+# 
+===== get rssi =====
+get rssi
+rssi_channel = 0
+Allowed range: 0 - 18
+
+rssi_src_frame_errors = OFF
+Allowed values: OFF, ON
+
+rssi_scale = 100
+Allowed range: 1 - 255
+
+rssi_offset = 0
+Allowed range: -100 - 100
+
+rssi_invert = OFF
+Allowed values: OFF, ON
+
+rssi_src_frame_lpf_period = 30
+Allowed range: 0 - 255
+
+blackbox_disable_rssi = OFF
+Allowed values: OFF, ON
+
+osd_warn_rssi = ON
+Allowed values: OFF, ON
+Default value: OFF
+
+osd_warn_rssi_dbm = ON
+Allowed values: OFF, ON
+Default value: OFF
+
+osd_rssi_alarm = 20
+Allowed range: 0 - 100
+
+osd_rssi_dbm_alarm = -60
+Allowed range: -130 - 20
+
+osd_rssi_pos = 2103
+Allowed range: 0 - 65535
+Default value: 234
+
+osd_rssi_dbm_pos = 2135
+Allowed range: 0 - 65535
+Default value: 234
+
+osd_stat_min_rssi = OFF
+Allowed values: OFF, ON
+Default value: ON
+
+osd_stat_min_rssi_dbm = OFF
+Allowed values: OFF, ON
+
+# 
+===== get osd_rssi =====
+get osd_rssi
+osd_rssi_alarm = 20
+Allowed range: 0 - 100
+
+osd_rssi_dbm_alarm = -60
+Allowed range: -130 - 20
+
+osd_rssi_pos = 2103
+Allowed range: 0 - 65535
+Default value: 234
+
+osd_rssi_dbm_pos = 2135
+Allowed range: 0 - 65535
+Default value: 234
+
+# 
+===== get osd_link =====
+get osd_link
+osd_link_quality_alarm = 80
+Allowed range: 0 - 100
+
+osd_link_quality_pos = 2167
+Allowed range: 0 - 65535
+Default value: 234
+
+osd_link_tx_power_pos = 234
+Allowed range: 0 - 65535
+
+# 
+===== get osd_rsnr =====
+get osd_rsnr
+###ERROR IN get: INVALID NAME###
+
+# 
+===== get telemetry_disabled =====
+get telemetry_disabled
+telemetry_disabled_voltage = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_current = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_fuel = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_mode = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_acc_x = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_acc_y = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_acc_z = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_pitch = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_roll = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_heading = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_altitude = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_vario = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_lat_long = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_ground_speed = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_distance = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_esc_current = ON
+Allowed values: OFF, ON
+
+telemetry_disabled_esc_voltage = ON
+Allowed values: OFF, ON
+
+telemetry_disabled_esc_rpm = ON
+Allowed values: OFF, ON
+
+telemetry_disabled_esc_temperature = ON
+Allowed values: OFF, ON
+
+telemetry_disabled_temperature = OFF
+Allowed values: OFF, ON
+
+telemetry_disabled_cap_used = ON
+Allowed values: OFF, ON
+
+# 
+===== get crsf =====
+get crsf
+crsf_use_rx_snr = OFF
+Allowed values: OFF, ON
+
+crsf_use_negotiated_baud = OFF
+Allowed values: OFF, ON
+
+# 
+===== get report_cell_voltage =====
+get report_cell_voltage
+report_cell_voltage = OFF
+Allowed values: OFF, ON
+
+# 
+===== serial =====
+serial
+serial 20 1 115200 57600 0 115200
+serial 0 0 115200 57600 0 115200
+serial 1 64 115200 57600 0 115200
+serial 2 0 115200 57600 0 115200
+serial 3 1 115200 57600 0 115200
+serial 4 0 115200 57600 0 115200
+serial 5 2 115200 57600 0 115200
+
+# 
+===== diff all =====
+diff all
+
+# version
+# Betaflight / SPEEDYBEEF405V3 (SBF4) 4.3.2 Apr  7 2023 / 03:15:27 (f156481e9) MSP API: 1.44
+
+# start the command batch
+batch start
+
+# reset configuration to default settings
+defaults nosave
+
+board_name SPEEDYBEEF405V3
+mcu_id 0031002f3133470738373034
+signature 
+
+# feature
+feature INFLIGHT_ACC_CAL
+feature GPS
+
+# serial
+serial 4 0 115200 57600 0 115200
+serial 5 2 115200 57600 0 115200
+
+# beacon
+beacon RX_LOST
+
+# map
+map ATRE1234
+
+# aux
+aux 0 0 0 1800 2100 0 0
+aux 1 1 1 900 1200 0 0
+aux 2 2 1 1300 1700 0 0
+aux 3 6 2 1800 2100 0 0
+aux 4 46 3 1800 2100 0 0
+
+# rxrange
+rxrange 1 1240 2012
+rxrange 3 1240 2012
+
+# rxfail
+rxfail 3 a
+
+# master
+set acc_calibration = -41,-57,21,1
+set serialrx_provider = CRSF
+set rx_min_usec = 988
+set rx_max_usec = 2012
+set failsafe_delay = 10
+set failsafe_procedure = GPS-RESCUE
+set vbat_min_cell_voltage = 320
+set 3d_deadband_throttle = 100
+set gps_provider = UBLOX
+set gps_sbas_mode = AUTO
+set gps_auto_baud = ON
+set gps_ublox_use_galileo = ON
+set gps_set_home_point_once = ON
+set gps_rescue_initial_alt = 55
+set osd_warn_rssi = ON
+set osd_warn_link_quality = ON
+set osd_warn_rssi_dbm = ON
+set osd_vbat_pos = 2423
+set osd_rssi_pos = 2103
+set osd_link_quality_pos = 2167
+set osd_rssi_dbm_pos = 2135
+set osd_flymode_pos = 2369
+set osd_throttle_pos = 2327
+set osd_vtx_channel_pos = 181
+set osd_current_pos = 2390
+set osd_mah_drawn_pos = 2358
+set osd_gps_speed_pos = 2145
+set osd_gps_lon_pos = 18817
+set osd_gps_lat_pos = 18785
+set osd_gps_sats_pos = 2081
+set osd_home_dir_pos = 65
+set osd_home_dist_pos = 2113
+set osd_flight_dist_pos = 161
+set osd_compass_bar_pos = 300
+set osd_altitude_pos = 18561
+set osd_warnings_pos = 14600
+set osd_avg_cell_voltage_pos = 2455
+set osd_battery_usage_pos = 33015
+set osd_disarmed_pos = 2282
+set osd_total_flights_pos = 304
+set osd_stat_max_dist = ON
+set osd_stat_min_batt = OFF
+set osd_stat_min_rssi = OFF
+set osd_stat_used_mah = OFF
+set osd_stat_flight_dist = ON
+set osd_stat_total_flights = ON
+set osd_stat_total_time = ON
+set osd_stat_total_dist = ON
+
+profile 0
+
+profile 1
+
+profile 2
+
+# restore original profile selection
+profile 0
+
+rateprofile 0
+
+rateprofile 1
+
+rateprofile 2
+
+rateprofile 3
+
+rateprofile 4
+
+rateprofile 5
+
+# restore original rateprofile selection
+rateprofile 0
+
+# save configuration
+save
+# 
