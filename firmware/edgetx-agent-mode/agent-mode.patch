@@ -1,0 +1,1595 @@
+diff --git a/radio/src/agent/agent.cpp b/radio/src/agent/agent.cpp
+new file mode 100644
+index 0000000..9f6a862
+--- /dev/null
++++ b/radio/src/agent/agent.cpp
+@@ -0,0 +1,1329 @@
++/*
++ * EdgeTX agent mode
++ *
++ * Lets a PC-side agent read and change the radio over the USB serial CLI
++ * while the radio keeps running and transmitting. The SD card is never
++ * shared with the PC: the radio does all file work itself.
++ *
++ * Protocol (one request per line, single spaces, '%XX' escapes in paths):
++ *
++ *   ag <id> <verb> [args...]
++ *
++ * Every response line starts with "@<id> ":
++ *
++ *   @<id> = {json}          data object (zero or more)
++ *   @<id> b <base64>        binary chunk (file reads)
++ *   @<id> .ok [{json}]      success, last line
++ *   @<id> .err <code> [txt] failure, last line
++ *
++ * Verbs: hello, echo, info, values, sensors, models, guard, ls, stat, get,
++ *        put, commit, rm, mkdir, select, reload, save, screen, key, rot,
++ *        crsf, crsfrx
++ *
++ * Changes (commit, select, reload, key, rot, CRSF parameter writes) are
++ * refused unless the throttle stick is low. Replaced files are moved to
++ * /AGENT/BACKUP first; a model that fails to load is rolled back.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#include "agent.h"
++
++#include <ctype.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include <FreeRTOS/include/FreeRTOS.h>
++#include <FreeRTOS/include/task.h>
++
++#include "edgetx.h"
++#include "analogs.h"
++#include "crc.h"
++#include "fw_version.h"
++#include "hal/adc_driver.h"
++#include "hal/key_driver.h"
++#include "hal/switch_driver.h"
++#include "hal/usb_driver.h"
++#include "input_mapping.h"
++#include "os/sleep.h"
++#include "os/time.h"
++#include "rtc.h"
++#include "sdcard.h"
++#include "storage/modelslist.h"
++#include "storage/storage.h"
++#include "switches.h"
++#include "telemetry/crossfire.h"
++#include "telemetry/telemetry.h"
++
++#if defined(COLORLCD)
++#include "layer.h"
++#include "layout.h"
++#include "view_main.h"
++#include "stb/stb_image_write.h"
++#endif
++
++#define AGENT_DIR        "/AGENT"
++#define AGENT_TMP_DIR    AGENT_DIR "/TMP"
++#define AGENT_BACKUP_DIR AGENT_DIR "/BACKUP"
++#define AGENT_SCREEN     AGENT_DIR "/screen.png"
++
++// Throttle stick must be below this (percent, -100..100) for any change.
++#define AGENT_THROTTLE_LOW_PCT (-50)
++
++#define AGENT_LINE_MAX 768
++#define AGENT_PATH_MAX 128
++#define AGENT_GET_MAX  4096
++#define AGENT_CHUNK    384  // raw bytes per base64 line (512 chars)
++
++/* ------------------------------------------------------------------ */
++/* Output                                                               */
++/* ------------------------------------------------------------------ */
++
++static void (*s_putc)(uint8_t) = nullptr;
++static char s_id[16];
++static bool s_echo = true;
++static bool s_txGaveUp = false;
++
++static char s_line[AGENT_LINE_MAX];
++static size_t s_len = 0;
++static bool s_first = true;
++
++// The USB CDC transmit ring overwrites itself when full: wait for room.
++static void txWait()
++{
++#if defined(USB_SERIAL)
++  if (s_txGaveUp || getSelectedUsbMode() != USB_SERIAL_MODE) return;
++  uint32_t start = time_get_ms();
++  while (usbSerialFreeSpace() < 128) {
++    if (!usbPlugged() || (time_get_ms() - start) > 1000) {
++      s_txGaveUp = true;  // host is not reading: do not stall the CLI
++      return;
++    }
++    sleep_ms(1);
++  }
++#endif
++}
++
++static void txWrite(const char* s, size_t n)
++{
++  if (!s_putc) return;
++  for (size_t i = 0; i < n; i++) {
++    if ((i & 63) == 0) txWait();
++    s_putc((uint8_t)s[i]);
++  }
++}
++
++static void lineAppend(const char* s, size_t n)
++{
++  const size_t room = AGENT_LINE_MAX - 3;  // keep space for "\r\n"
++  if (s_len >= room) return;
++  if (n > room - s_len) n = room - s_len;
++  memcpy(s_line + s_len, s, n);
++  s_len += n;
++}
++
++static void lineStr(const char* s) { lineAppend(s, strlen(s)); }
++
++static void linePrintf(const char* fmt, ...)
++{
++  char tmp[160];
++  va_list ap;
++  va_start(ap, fmt);
++  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
++  va_end(ap);
++  if (n <= 0) return;
++  if (n >= (int)sizeof(tmp)) n = sizeof(tmp) - 1;
++  lineAppend(tmp, n);
++}
++
++static void lineBegin(const char* tag)
++{
++  s_len = 0;
++  lineStr("@");
++  lineStr(s_id);
++  lineStr(" ");
++  lineStr(tag);
++  s_first = true;
++}
++
++static void lineEnd()
++{
++  s_line[s_len++] = '\r';
++  s_line[s_len++] = '\n';
++  txWrite(s_line, s_len);
++  s_len = 0;
++}
++
++static void jSep()
++{
++  if (!s_first) lineStr(",");
++  s_first = false;
++}
++
++static void jKey(const char* k)
++{
++  jSep();
++  lineStr("\"");
++  lineStr(k);
++  lineStr("\":");
++}
++
++static void jEscaped(const char* s, size_t maxlen)
++{
++  lineStr("\"");
++  for (size_t i = 0; i < maxlen && s[i]; i++) {
++    unsigned char c = (unsigned char)s[i];
++    if (c == '"' || c == '\\') {
++      char e[2] = {'\\', (char)c};
++      lineAppend(e, 2);
++    } else if (c < 0x20) {
++      linePrintf("\\u%04x", c);
++    } else {
++      lineAppend((const char*)&c, 1);
++    }
++  }
++  lineStr("\"");
++}
++
++static void jStr(const char* k, const char* v, size_t maxlen = 256)
++{
++  jKey(k);
++  if (v)
++    jEscaped(v, maxlen);
++  else
++    lineStr("null");
++}
++
++static void jInt(const char* k, long v)
++{
++  jKey(k);
++  linePrintf("%ld", v);
++}
++
++static void jBool(const char* k, bool v)
++{
++  jKey(k);
++  lineStr(v ? "true" : "false");
++}
++
++static void jArrOpen(const char* k)
++{
++  jKey(k);
++  lineStr("[");
++  s_first = true;
++}
++
++static void jArrClose()
++{
++  lineStr("]");
++  s_first = false;
++}
++
++static void jObjOpen()
++{
++  jSep();
++  lineStr("{");
++  s_first = true;
++}
++
++static void jObjClose()
++{
++  lineStr("}");
++  s_first = false;
++}
++
++static void jArrInt(long v)
++{
++  jSep();
++  linePrintf("%ld", v);
++}
++
++// "@id = {" ... "}"
++static void objBegin()
++{
++  lineBegin("= {");
++  s_first = true;
++}
++
++static void objEnd()
++{
++  lineStr("}");
++  lineEnd();
++}
++
++static int replyOk()
++{
++  lineBegin(".ok");
++  lineEnd();
++  return 0;
++}
++
++// Ends with a JSON object built by the caller between okBegin/okEnd.
++static void okBegin()
++{
++  lineBegin(".ok {");
++  s_first = true;
++}
++
++static int okEnd()
++{
++  lineStr("}");
++  lineEnd();
++  return 0;
++}
++
++static int replyErr(const char* code, const char* text = nullptr)
++{
++  lineBegin(".err ");
++  lineStr(code);
++  if (text && text[0]) {
++    lineStr(" ");
++    lineStr(text);
++  }
++  lineEnd();
++  return -1;
++}
++
++/* ------------------------------------------------------------------ */
++/* Helpers                                                              */
++/* ------------------------------------------------------------------ */
++
++static int hexVal(char c)
++{
++  if (c >= '0' && c <= '9') return c - '0';
++  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++  return -1;
++}
++
++// Absolute SD path with '%XX' escapes (spaces must be sent as %20).
++static bool decodePath(const char* in, char* out, size_t outlen)
++{
++  if (!in) return false;
++  size_t o = 0;
++  for (size_t i = 0; in[i]; i++) {
++    char c = in[i];
++    if (c == '%' && hexVal(in[i + 1]) >= 0 && hexVal(in[i + 2]) >= 0) {
++      c = (char)(hexVal(in[i + 1]) * 16 + hexVal(in[i + 2]));
++      i += 2;
++    }
++    if (o + 1 >= outlen) return false;
++    out[o++] = c;
++  }
++  out[o] = '\0';
++  return o > 0 && out[0] == '/' && strstr(out, "..") == nullptr;
++}
++
++static bool safeName(const char* s)
++{
++  if (!s || !s[0] || strlen(s) > 48) return false;
++  for (const char* p = s; *p; p++) {
++    if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_' && *p != '-')
++      return false;
++  }
++  return s[0] != '.';
++}
++
++static const char B64[] =
++    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++static size_t b64Encode(const uint8_t* in, size_t n, char* out)
++{
++  size_t o = 0;
++  for (size_t i = 0; i < n; i += 3) {
++    uint32_t v = (uint32_t)in[i] << 16;
++    if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
++    if (i + 2 < n) v |= in[i + 2];
++    out[o++] = B64[(v >> 18) & 63];
++    out[o++] = B64[(v >> 12) & 63];
++    out[o++] = (i + 1 < n) ? B64[(v >> 6) & 63] : '=';
++    out[o++] = (i + 2 < n) ? B64[v & 63] : '=';
++  }
++  out[o] = '\0';
++  return o;
++}
++
++static int b64Val(char c)
++{
++  if (c >= 'A' && c <= 'Z') return c - 'A';
++  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
++  if (c >= '0' && c <= '9') return c - '0' + 52;
++  if (c == '+') return 62;
++  if (c == '/') return 63;
++  return -1;
++}
++
++static int b64Decode(const char* in, uint8_t* out, size_t outmax)
++{
++  size_t n = strlen(in);
++  if (n % 4) return -1;
++  size_t o = 0;
++  for (size_t i = 0; i < n; i += 4) {
++    int a = b64Val(in[i]), b = b64Val(in[i + 1]);
++    int c = in[i + 2] == '=' ? 0 : b64Val(in[i + 2]);
++    int d = in[i + 3] == '=' ? 0 : b64Val(in[i + 3]);
++    if (a < 0 || b < 0 || c < 0 || d < 0) return -1;
++    uint32_t v = (a << 18) | (b << 12) | (c << 6) | d;
++    if (o >= outmax) return -1;
++    out[o++] = (v >> 16) & 0xFF;
++    if (in[i + 2] != '=') {
++      if (o >= outmax) return -1;
++      out[o++] = (v >> 8) & 0xFF;
++    }
++    if (in[i + 3] != '=') {
++      if (o >= outmax) return -1;
++      out[o++] = v & 0xFF;
++    }
++  }
++  return (int)o;
++}
++
++static uint32_t crc32Update(uint32_t crc, const uint8_t* p, size_t n)
++{
++  crc = ~crc;
++  while (n--) {
++    crc ^= *p++;
++    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++  }
++  return ~crc;
++}
++
++static FIL s_file;
++static DIR s_dir;
++static FILINFO s_fno;
++static uint8_t s_fbuf[AGENT_CHUNK];
++static uint8_t s_wbuf[800];
++static char s_b64[AGENT_CHUNK * 4 / 3 + 8];
++
++static bool fileCrc32(const char* path, uint32_t* crc, uint32_t* size)
++{
++  if (f_open(&s_file, path, FA_OPEN_EXISTING | FA_READ) != FR_OK) return false;
++  uint32_t c = 0, total = 0;
++  UINT got = 0;
++  bool ok = true;
++  for (;;) {
++    if (f_read(&s_file, s_fbuf, sizeof(s_fbuf), &got) != FR_OK) {
++      ok = false;
++      break;
++    }
++    if (got == 0) break;
++    c = crc32Update(c, s_fbuf, got);
++    total += got;
++  }
++  f_close(&s_file);
++  *crc = c;
++  *size = total;
++  return ok;
++}
++
++static void ensureAgentDirs()
++{
++  sdCheckAndCreateDirectory(AGENT_DIR);
++  sdCheckAndCreateDirectory(AGENT_TMP_DIR);
++  sdCheckAndCreateDirectory(AGENT_BACKUP_DIR);
++}
++
++static int throttlePercent()
++{
++  // physical stick that carries the throttle in the current stick mode
++  int v = calibratedAnalogs[inputMappingConvertMode(inputMappingGetThrottle())];
++  if (g_model.throttleReversed) v = -v;
++  return v * 100 / RESX;
++}
++
++static const char* guardReason()
++{
++  if (throttlePercent() > AGENT_THROTTLE_LOW_PCT) return "throttle_not_low";
++  return nullptr;
++}
++
++static bool uiAtMainView()
++{
++#if defined(COLORLCD)
++  Window* top = Layer::back();
++  return top == nullptr || top == ViewMain::instance();
++#else
++  return true;
++#endif
++}
++
++/* ------------------------------------------------------------------ */
++/* Requests executed in the main (UI) task                              */
++/* ------------------------------------------------------------------ */
++
++enum { REQ_IDLE = 0, REQ_PENDING, REQ_RUNNING, REQ_DONE };
++enum { OP_COMMIT = 1, OP_SELECT, OP_RELOAD, OP_SCREEN, OP_CRSF, OP_SAVE };
++
++struct AgentRequest {
++  volatile uint8_t state;
++  uint8_t op;
++  bool force;
++  bool ok;
++  char a[AGENT_PATH_MAX];
++  char b[AGENT_PATH_MAX];
++  uint8_t data[TELEMETRY_OUTPUT_BUFFER_SIZE];
++  uint8_t len;
++  char result[240];  // JSON members on success, error code (+ text) on failure
++};
++
++static AgentRequest s_req;
++
++#if defined(LUA) && defined(COLORLCD)
++static TelemetryQueue* s_crsfQueue = nullptr;
++#endif
++
++static bool runInMain(uint32_t timeoutMs)
++{
++  s_req.ok = false;
++  s_req.result[0] = '\0';
++  s_req.state = REQ_PENDING;
++  uint32_t start = time_get_ms();
++  for (;;) {
++    if (s_req.state == REQ_DONE) {
++      s_req.state = REQ_IDLE;
++      return true;
++    }
++    uint32_t elapsed = time_get_ms() - start;
++    if (elapsed > timeoutMs) {
++      bool cancelled = false;
++      taskENTER_CRITICAL();
++      if (s_req.state == REQ_PENDING) {
++        s_req.state = REQ_IDLE;
++        cancelled = true;
++      }
++      taskEXIT_CRITICAL();
++      if (cancelled) {
++        strcpy(s_req.result, "main_task_timeout");
++        return false;
++      }
++      if (elapsed > timeoutMs + 20000) {
++        strcpy(s_req.result, "main_task_stuck");
++        return false;
++      }
++    }
++    sleep_ms(5);
++  }
++}
++
++static void reqFail(const char* code, const char* text = nullptr)
++{
++  s_req.ok = false;
++  if (text)
++    snprintf(s_req.result, sizeof(s_req.result), "%s %s", code, text);
++  else
++    snprintf(s_req.result, sizeof(s_req.result), "%s", code);
++}
++
++static void appendResult(const char* fmt, ...)
++{
++  size_t used = strlen(s_req.result);
++  if (used >= sizeof(s_req.result) - 1) return;
++  va_list ap;
++  va_start(ap, fmt);
++  vsnprintf(s_req.result + used, sizeof(s_req.result) - used, fmt, ap);
++  va_end(ap);
++}
++
++static bool isCurrentModelPath(const char* path)
++{
++  char cur[AGENT_PATH_MAX];
++  snprintf(cur, sizeof(cur), MODELS_PATH "/%s", g_eeGeneral.currModelFilename);
++  return strcasecmp(path, cur) == 0;
++}
++
++static const char* reloadCurrentModel()
++{
++#if defined(COLORLCD)
++  LayoutFactory::deleteCustomScreens();
++#endif
++  const char* err = loadModel(g_eeGeneral.currModelFilename, false);
++#if defined(COLORLCD)
++  LayoutFactory::loadCustomScreens();
++#endif
++  modelslist.updateCurrentModelCell();
++  return err;
++}
++
++static void makeBackupPath(const char* src, char* out, size_t outlen)
++{
++  struct gtm t;
++  gettime(&t);
++  char flat[AGENT_PATH_MAX];
++  size_t o = 0;
++  for (const char* p = src + 1; *p && o + 1 < sizeof(flat); p++)
++    flat[o++] = (*p == '/') ? '_' : *p;
++  flat[o] = '\0';
++  snprintf(out, outlen, AGENT_BACKUP_DIR "/%04d%02d%02d-%02d%02d%02d_%s",
++           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min,
++           t.tm_sec, flat);
++}
++
++static void opCommit()
++{
++  const char* tmp = s_req.a;
++  const char* dest = s_req.b;
++
++  storageCheck(true);  // flush pending radio/model writes before replacing files
++
++  char backup[AGENT_PATH_MAX] = "";
++  if (f_stat(dest, &s_fno) == FR_OK) {
++    makeBackupPath(dest, backup, sizeof(backup));
++    if (f_rename(dest, backup) != FR_OK) return reqFail("backup_failed");
++  }
++  if (f_rename(tmp, dest) != FR_OK) {
++    if (backup[0]) f_rename(backup, dest);
++    return reqFail("rename_failed");
++  }
++
++  bool reloaded = false;
++  if (isCurrentModelPath(dest)) {
++    const char* err = reloadCurrentModel();
++    if (err) {
++      // roll back: keep the rejected file next to the backup, restore and reload
++      char rejected[AGENT_PATH_MAX];
++      snprintf(rejected, sizeof(rejected), "%s.rejected", backup[0] ? backup : AGENT_BACKUP_DIR "/model");
++      f_rename(dest, rejected);
++      if (backup[0]) f_rename(backup, dest);
++      reloadCurrentModel();
++      return reqFail("model_load_failed", err);
++    }
++    reloaded = true;
++  }
++
++  bool radio = strcasecmp(dest, RADIO_PATH "/radio.yml") == 0;
++  s_req.ok = true;
++  s_req.result[0] = '\0';
++  appendResult("\"backup\":\"%s\",\"reloaded\":%s,\"reboot_required\":%s",
++               backup, reloaded ? "true" : "false", radio ? "true" : "false");
++}
++
++static void opSelect()
++{
++  ModelCell* target = nullptr;
++  for (auto cell : modelslist) {
++    if (strcasecmp(cell->modelFilename, s_req.a) == 0) {
++      target = cell;
++      break;
++    }
++  }
++  if (!target) return reqFail("model_not_found");
++  if (target == modelslist.getCurrentModel()) {
++    s_req.ok = true;
++    strcpy(s_req.result, "\"changed\":false");
++    return;
++  }
++  if (TELEMETRY_STREAMING() && !s_req.force) return reqFail("link_active", "pass force");
++
++  // Same sequence as the model selection page
++  storageFlushCurrentModel();
++  storageCheck(true);
++  memcpy(g_eeGeneral.currModelFilename, target->modelFilename, LEN_MODEL_FILENAME);
++#if defined(COLORLCD)
++  LayoutFactory::deleteCustomScreens();
++#endif
++  const char* err = loadModel(g_eeGeneral.currModelFilename, true);
++  modelslist.setCurrentModel(target);
++#if defined(COLORLCD)
++  LayoutFactory::loadCustomScreens();
++#endif
++  storageDirty(EE_GENERAL);
++  storageCheck(true);
++
++  if (err) return reqFail("model_load_failed", err);
++  s_req.ok = true;
++  strcpy(s_req.result, "\"changed\":true");
++}
++
++static void opReload()
++{
++  storageCheck(true);
++  const char* err = reloadCurrentModel();
++  if (err) return reqFail("model_load_failed", err);
++  s_req.ok = true;
++}
++
++#if defined(COLORLCD)
++static FRESULT s_pngResult;
++
++static void pngWrite(void* ctx, void* data, int size)
++{
++  UINT written = 0;
++  FRESULT r = f_write((FIL*)ctx, data, size, &written);
++  if (r != FR_OK || (int)written != size) s_pngResult = r != FR_OK ? r : FR_DISK_ERR;
++}
++#endif
++
++static void opScreen()
++{
++#if defined(COLORLCD)
++  ensureAgentDirs();
++  lv_img_dsc_t* snap = lv_snapshot_take(lv_scr_act(), LV_IMG_CF_TRUE_COLOR);
++  if (!snap) return reqFail("snapshot_failed");
++  uint8_t* img = (uint8_t*)malloc(LCD_W * LCD_H * 3);
++  if (!img) {
++    lv_snapshot_free(snap);
++    return reqFail("no_memory");
++  }
++  uint8_t* d = img;
++  for (int y = 0; y < LCD_H; y++) {
++    for (int x = 0; x < LCD_W; x++) {
++      lv_color_t px = lv_img_buf_get_px_color(snap, x, y, {});
++      *d++ = (uint8_t)((px.ch.red * 527 + 23) >> 6);
++      *d++ = (uint8_t)((px.ch.green * 259 + 33) >> 6);
++      *d++ = (uint8_t)((px.ch.blue * 527 + 23) >> 6);
++    }
++  }
++  lv_snapshot_free(snap);
++
++  if (f_open(&s_file, AGENT_SCREEN, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
++    free(img);
++    return reqFail("open_failed");
++  }
++  s_pngResult = FR_OK;
++  int ok = stbi_write_png_to_func(pngWrite, &s_file, LCD_W, LCD_H, 3, img, LCD_W * 3);
++  f_close(&s_file);
++  free(img);
++  if (!ok || s_pngResult != FR_OK) return reqFail("write_failed");
++
++  s_req.ok = true;
++  snprintf(s_req.result, sizeof(s_req.result),
++           "\"path\":\"" AGENT_SCREEN "\",\"w\":%d,\"h\":%d", LCD_W, LCD_H);
++#else
++  reqFail("not_supported");
++#endif
++}
++
++// Same framing as Lua crossfireTelemetryPush(): data[0] = frame type.
++static void opCrsf()
++{
++#if defined(CROSSFIRE)
++  bool external = moduleState[EXTERNAL_MODULE].protocol == PROTOCOL_CHANNELS_CROSSFIRE;
++#if defined(HARDWARE_INTERNAL_MODULE)
++  bool internal = moduleState[INTERNAL_MODULE].protocol == PROTOCOL_CHANNELS_CROSSFIRE;
++#else
++  bool internal = false;
++#endif
++  if (!internal && !external) return reqFail("no_crsf_module");
++  if (!outputTelemetryBuffer.isAvailable()) return reqFail("busy");
++
++  uint8_t command = s_req.data[0];
++  uint8_t length = s_req.len - 1;
++  if (length + 5 > TELEMETRY_OUTPUT_BUFFER_SIZE) return reqFail("too_long");
++
++  outputTelemetryBuffer.pushByte(MODULE_ADDRESS);
++  outputTelemetryBuffer.pushByte(command == COMMAND_ID ? 3 + length : 2 + length);
++  outputTelemetryBuffer.pushByte(command);
++  for (uint8_t i = 0; i < length; i++) outputTelemetryBuffer.pushByte(s_req.data[1 + i]);
++  if (command == COMMAND_ID) {
++    outputTelemetryBuffer.pushByte(crc8_BA(outputTelemetryBuffer.data + 2, 1 + length));
++    outputTelemetryBuffer.pushByte(crc8(outputTelemetryBuffer.data + 2, 2 + length));
++  } else {
++    outputTelemetryBuffer.pushByte(crc8(outputTelemetryBuffer.data + 2, 1 + length));
++  }
++  outputTelemetryBuffer.setDestination(internal ? 0 : TELEMETRY_ENDPOINT_SPORT);
++  s_req.ok = true;
++#else
++  reqFail("not_supported");
++#endif
++}
++
++void agentPerMain()
++{
++  static bool initialised = false;
++  if (!initialised) {
++    initialised = true;
++#if defined(LUA) && defined(COLORLCD)
++    s_crsfQueue = new TelemetryQueue();
++    registerTelemetryQueue(s_crsfQueue);
++#endif
++  }
++
++  bool take = false;
++  taskENTER_CRITICAL();
++  if (s_req.state == REQ_PENDING) {
++    s_req.state = REQ_RUNNING;
++    take = true;
++  }
++  taskEXIT_CRITICAL();
++  if (!take) return;
++
++  switch (s_req.op) {
++    case OP_COMMIT: opCommit(); break;
++    case OP_SELECT: opSelect(); break;
++    case OP_RELOAD: opReload(); break;
++    case OP_SCREEN: opScreen(); break;
++    case OP_CRSF:   opCrsf(); break;
++    case OP_SAVE:
++      storageCheck(true);
++      s_req.ok = true;
++      break;
++    default: reqFail("bad_op"); break;
++  }
++  s_req.state = REQ_DONE;
++}
++
++// Run an op in the main task and print its result as the final line.
++static int finishMainOp(uint32_t timeoutMs)
++{
++  if (!runInMain(timeoutMs)) return replyErr(s_req.result);
++  if (!s_req.ok) return replyErr(s_req.result);
++  if (s_req.result[0]) {
++    okBegin();
++    lineStr(s_req.result);
++    return okEnd();
++  }
++  return replyOk();
++}
++
++/* ------------------------------------------------------------------ */
++/* Virtual inputs                                                       */
++/* ------------------------------------------------------------------ */
++
++static volatile uint32_t s_vkMask = 0;
++static volatile uint32_t s_vkUntil = 0;
++static volatile int16_t s_rotOffset = 0;
++
++uint32_t agentVirtualKeys()
++{
++  uint32_t m = s_vkMask;
++  if (m && (int32_t)(time_get_ms() - s_vkUntil) >= 0) {
++    s_vkMask = 0;
++    return 0;
++  }
++  return m;
++}
++
++int16_t agentRotaryOffset() { return s_rotOffset; }
++
++struct AgentKey {
++  const char* name;
++  uint8_t key;
++};
++
++static const AgentKey s_keys[] = {
++    {"menu", KEY_MENU},   {"exit", KEY_EXIT},   {"enter", KEY_ENTER},
++    {"pgup", KEY_PAGEUP}, {"pgdn", KEY_PAGEDN}, {"up", KEY_UP},
++    {"down", KEY_DOWN},   {"left", KEY_LEFT},   {"right", KEY_RIGHT},
++    {"plus", KEY_PLUS},   {"minus", KEY_MINUS}, {"model", KEY_MODEL},
++    {"tele", KEY_TELE},   {"sys", KEY_SYS},     {"shift", KEY_SHIFT},
++    {"bind", KEY_BIND},
++};
++
++/* ------------------------------------------------------------------ */
++/* CLI-side verbs                                                       */
++/* ------------------------------------------------------------------ */
++
++static const char* arg(const char** argv, int i) { return argv[i] ? argv[i] : ""; }
++
++static bool argInt(const char** argv, int i, long* v)
++{
++  const char* s = arg(argv, i);
++  if (!s[0]) return false;
++  char* end = nullptr;
++  *v = strtol(s, &end, 0);
++  return end && *end == '\0';
++}
++
++static int verbHello()
++{
++  s_echo = false;
++  objBegin();
++  jInt("proto", AGENT_PROTOCOL_VERSION);
++  jStr("agent", AGENT_VERSION);
++  jStr("fw", vers_stamp);
++  jStr("board", FLAVOUR);
++  objEnd();
++  return replyOk();
++}
++
++static int verbEcho(const char** argv)
++{
++  s_echo = strcmp(arg(argv, 3), "off") != 0;
++  return replyOk();
++}
++
++static int verbInfo()
++{
++  objBegin();
++  jInt("proto", AGENT_PROTOCOL_VERSION);
++  jStr("agent", AGENT_VERSION);
++  jStr("fw", vers_stamp);
++  jStr("board", FLAVOUR);
++  jStr("model_file", g_eeGeneral.currModelFilename, LEN_MODEL_FILENAME);
++  jStr("model_name", g_model.header.name, LEN_MODEL_NAME);
++#if defined(HARDWARE_INTERNAL_MODULE)
++  jInt("rx_num_int", g_model.header.modelId[INTERNAL_MODULE]);
++  jInt("int_type", g_model.moduleData[INTERNAL_MODULE].type);
++#endif
++  jInt("rx_num_ext", g_model.header.modelId[EXTERNAL_MODULE]);
++  jInt("ext_type", g_model.moduleData[EXTERNAL_MODULE].type);
++  jInt("ext_proto", moduleState[EXTERNAL_MODULE].protocol);
++  jInt("fm", mixerCurrentFlightMode);
++  jInt("vbat_mv", (long)g_vbat100mV * 100);
++  jBool("telemetry", TELEMETRY_STREAMING());
++  jInt("rssi", TELEMETRY_RSSI());
++  jInt("throttle_pct", throttlePercent());
++  jStr("guard", guardReason());
++  jBool("ui_main", uiAtMainView());
++  jInt("uptime_ms", time_get_ms());
++  objEnd();
++
++#if defined(CROSSFIRE)
++  objBegin();
++  lineStr("\"crsf_ext\":{");
++  s_first = true;
++  const auto& st = crossfireModuleStatus[EXTERNAL_MODULE];
++  jStr("name", st.name, CRSF_NAME_MAXSIZE);
++  jBool("elrs", st.isELRS);
++  jKey("version");
++  linePrintf("\"%d.%d.%d\"", st.major, st.minor, st.revision);
++  jObjClose();
++  objEnd();
++#endif
++  return replyOk();
++}
++
++static int verbValues()
++{
++  // inputs
++  objBegin();
++  jArrOpen("sticks");
++  for (uint8_t i = 0; i < adcGetMaxInputs(ADC_INPUT_MAIN); i++) {
++    jObjOpen();
++    jStr("n", analogGetCanonicalName(ADC_INPUT_MAIN, i));
++    jInt("v", calibratedAnalogs[i]);
++    jObjClose();
++  }
++  jArrClose();
++  jArrOpen("pots");
++  uint8_t flexOffset = adcGetInputOffset(ADC_INPUT_FLEX);
++  for (uint8_t i = 0; i < adcGetMaxInputs(ADC_INPUT_FLEX); i++) {
++    jObjOpen();
++    jStr("n", analogGetCanonicalName(ADC_INPUT_FLEX, i));
++    jInt("v", calibratedAnalogs[flexOffset + i]);
++    jObjClose();
++  }
++  jArrClose();
++  objEnd();
++
++  objBegin();
++  jArrOpen("switches");
++  for (uint8_t i = 0; i < switchGetMaxSwitches(); i++) {
++    if (!SWITCH_EXISTS(i)) continue;
++    jObjOpen();
++    jStr("n", switchGetDefaultName(i));
++    jInt("p", switchGetPosition(i));  // 0 up, 1 middle, 2 down
++    jObjClose();
++  }
++  jArrClose();
++  jArrOpen("trims");
++  for (uint8_t i = 0; i < keysGetMaxTrims(); i++) jArrInt(getTrimValue(mixerCurrentFlightMode, i));
++  jArrClose();
++  jInt("fm", mixerCurrentFlightMode);
++  objEnd();
++
++  // outputs
++  objBegin();
++  jArrOpen("ch");  // -1024..1024 per channel
++  for (uint8_t i = 0; i < MAX_OUTPUT_CHANNELS; i++) jArrInt(channelOutputs[i]);
++  jArrClose();
++  uint32_t ls[2] = {0, 0};
++  for (uint8_t i = 0; i < MAX_LOGICAL_SWITCHES && i < 64; i++)
++    if (getSwitch(SWSRC_FIRST_LOGICAL_SWITCH + i)) ls[i / 32] |= 1u << (i % 32);
++  jKey("ls");
++  linePrintf("\"%08lx%08lx\"", (unsigned long)ls[1], (unsigned long)ls[0]);
++  jInt("throttle_pct", throttlePercent());
++  objEnd();
++  return replyOk();
++}
++
++static int verbSensors()
++{
++  for (uint8_t i = 0; i < MAX_TELEMETRY_SENSORS; i++) {
++    TelemetrySensor& sensor = g_model.telemetrySensors[i];
++    if (!sensor.isAvailable()) continue;
++    TelemetryItem& item = telemetryItems[i];
++    objBegin();
++    jInt("i", i);
++    jStr("n", sensor.label, TELEM_LABEL_LEN);
++    jInt("u", sensor.unit);
++    jInt("p", sensor.prec);
++    jBool("ok", item.isAvailable());
++    jBool("fresh", item.isFresh());
++    if (sensor.unit == UNIT_TEXT)
++      jStr("txt", item.text, sizeof(item.text));
++    else
++      jInt("v", item.value);
++    objEnd();
++  }
++  return replyOk();
++}
++
++static int verbModels()
++{
++  ModelCell* cur = modelslist.getCurrentModel();
++  for (auto cell : modelslist) {
++    objBegin();
++    jStr("f", cell->modelFilename);
++    jStr("n", cell->modelName);
++    jBool("cur", cell == cur);
++    objEnd();
++  }
++  return replyOk();
++}
++
++static int verbGuard()
++{
++  objBegin();
++  const char* why = guardReason();
++  jBool("ok", why == nullptr);
++  jStr("reason", why);
++  jInt("throttle_pct", throttlePercent());
++  jInt("throttle_low_pct", AGENT_THROTTLE_LOW_PCT);
++  jBool("ui_main", uiAtMainView());
++  jBool("telemetry", TELEMETRY_STREAMING());
++  objEnd();
++  return replyOk();
++}
++
++static int verbLs(const char** argv)
++{
++  char path[AGENT_PATH_MAX];
++  if (!decodePath(arg(argv, 3), path, sizeof(path))) return replyErr("bad_path");
++  if (f_opendir(&s_dir, path) != FR_OK) return replyErr("not_found");
++  for (;;) {
++    if (f_readdir(&s_dir, &s_fno) != FR_OK || s_fno.fname[0] == 0) break;
++    objBegin();
++    jStr("n", s_fno.fname);
++    jInt("s", (long)s_fno.fsize);
++    jBool("d", (s_fno.fattrib & AM_DIR) != 0);
++    objEnd();
++  }
++  f_closedir(&s_dir);
++  return replyOk();
++}
++
++static int verbStat(const char** argv)
++{
++  char path[AGENT_PATH_MAX];
++  if (!decodePath(arg(argv, 3), path, sizeof(path))) return replyErr("bad_path");
++  if (f_stat(path, &s_fno) != FR_OK) return replyErr("not_found");
++  okBegin();
++  jBool("d", (s_fno.fattrib & AM_DIR) != 0);
++  jInt("s", (long)s_fno.fsize);
++  if (!(s_fno.fattrib & AM_DIR)) {
++    uint32_t crc = 0, size = 0;
++    if (!fileCrc32(path, &crc, &size)) {
++      s_len = 0;
++      return replyErr("read_failed");
++    }
++    jKey("crc");
++    linePrintf("\"%08lx\"", (unsigned long)crc);
++  }
++  return okEnd();
++}
++
++static int verbGet(const char** argv)
++{
++  char path[AGENT_PATH_MAX];
++  long offset = 0, len = 0;
++  if (!decodePath(arg(argv, 3), path, sizeof(path))) return replyErr("bad_path");
++  if (!argInt(argv, 4, &offset) || !argInt(argv, 5, &len) || offset < 0 || len <= 0)
++    return replyErr("bad_args", "get <path> <offset> <len>");
++  if (len > AGENT_GET_MAX) len = AGENT_GET_MAX;
++  if (f_open(&s_file, path, FA_OPEN_EXISTING | FA_READ) != FR_OK) return replyErr("not_found");
++  uint32_t size = f_size(&s_file);
++  if ((uint32_t)offset > size) {
++    f_close(&s_file);
++    return replyErr("bad_offset");
++  }
++  f_lseek(&s_file, offset);
++  uint32_t crc = 0, total = 0;
++  while (total < (uint32_t)len) {
++    uint32_t left = (uint32_t)len - total;
++    UINT want = left < AGENT_CHUNK ? left : AGENT_CHUNK, got = 0;
++    if (f_read(&s_file, s_fbuf, want, &got) != FR_OK) {
++      f_close(&s_file);
++      return replyErr("read_failed");
++    }
++    if (got == 0) break;
++    crc = crc32Update(crc, s_fbuf, got);
++    b64Encode(s_fbuf, got, s_b64);
++    lineBegin("b ");
++    lineStr(s_b64);
++    lineEnd();
++    total += got;
++  }
++  f_close(&s_file);
++  okBegin();
++  jInt("n", total);
++  jInt("size", size);
++  jBool("eof", offset + total >= size);
++  jKey("crc");
++  linePrintf("\"%08lx\"", (unsigned long)crc);
++  return okEnd();
++}
++
++// Writes go to /AGENT/TMP/<name> only; "commit" moves them into place.
++static int verbPut(const char** argv)
++{
++  const char* name = arg(argv, 3);
++  long offset = 0;
++  if (!safeName(name)) return replyErr("bad_name");
++  if (!argInt(argv, 4, &offset) || offset < 0) return replyErr("bad_args", "put <name> <offset> <base64>");
++  int n = b64Decode(arg(argv, 5), s_wbuf, sizeof(s_wbuf));
++  if (n < 0) return replyErr("bad_base64");
++
++  ensureAgentDirs();
++  char path[AGENT_PATH_MAX];
++  snprintf(path, sizeof(path), AGENT_TMP_DIR "/%s", name);
++  BYTE mode = offset == 0 ? (FA_CREATE_ALWAYS | FA_WRITE) : (FA_OPEN_EXISTING | FA_WRITE);
++  if (f_open(&s_file, path, mode) != FR_OK) return replyErr("open_failed");
++  if ((uint32_t)offset != f_size(&s_file)) {
++    f_close(&s_file);
++    return replyErr("offset_mismatch");
++  }
++  f_lseek(&s_file, offset);
++  UINT written = 0;
++  FRESULT r = n > 0 ? f_write(&s_file, s_wbuf, n, &written) : FR_OK;
++  uint32_t size = f_size(&s_file);
++  f_close(&s_file);
++  if (r != FR_OK || (int)written != n) return replyErr("write_failed");
++  okBegin();
++  jInt("size", size);
++  return okEnd();
++}
++
++static int verbCommit(const char** argv)
++{
++  const char* name = arg(argv, 3);
++  char dest[AGENT_PATH_MAX];
++  if (!safeName(name)) return replyErr("bad_name");
++  if (!decodePath(arg(argv, 4), dest, sizeof(dest))) return replyErr("bad_path");
++  const char* want = arg(argv, 5);
++  bool force = strcmp(arg(argv, 6), "force") == 0;
++  if (strlen(want) != 8) return replyErr("bad_args", "commit <name> <dest> <crc32> [force]");
++  if (strncasecmp(dest, AGENT_DIR "/", strlen(AGENT_DIR) + 1) == 0) return replyErr("bad_path");
++
++  const char* why = guardReason();
++  if (why) return replyErr("guard", why);
++
++  snprintf(s_req.a, sizeof(s_req.a), AGENT_TMP_DIR "/%s", name);
++  uint32_t crc = 0, size = 0;
++  if (!fileCrc32(s_req.a, &crc, &size)) return replyErr("tmp_not_found");
++  char have[12];
++  snprintf(have, sizeof(have), "%08lx", (unsigned long)crc);
++  if (strcasecmp(have, want) != 0) return replyErr("crc_mismatch", have);
++
++  if (isCurrentModelPath(dest) && !uiAtMainView() && !force)
++    return replyErr("ui_busy", "return to the main view or pass force");
++
++  strncpy(s_req.b, dest, sizeof(s_req.b) - 1);
++  s_req.b[sizeof(s_req.b) - 1] = '\0';
++  s_req.op = OP_COMMIT;
++  s_req.force = force;
++  return finishMainOp(15000);
++}
++
++static int verbRm(const char** argv)
++{
++  char path[AGENT_PATH_MAX];
++  if (!decodePath(arg(argv, 3), path, sizeof(path))) return replyErr("bad_path");
++  if (strncasecmp(path, AGENT_DIR "/", strlen(AGENT_DIR) + 1) != 0)
++    return replyErr("forbidden", "only files under " AGENT_DIR);
++  if (f_unlink(path) != FR_OK) return replyErr("rm_failed");
++  return replyOk();
++}
++
++static int verbMkdir(const char** argv)
++{
++  char path[AGENT_PATH_MAX];
++  if (!decodePath(arg(argv, 3), path, sizeof(path))) return replyErr("bad_path");
++  FRESULT r = f_mkdir(path);
++  if (r != FR_OK && r != FR_EXIST) return replyErr("mkdir_failed");
++  return replyOk();
++}
++
++static int verbSelect(const char** argv)
++{
++  const char* file = arg(argv, 3);
++  bool force = strcmp(arg(argv, 4), "force") == 0;
++  if (!safeName(file)) return replyErr("bad_name");
++  const char* why = guardReason();
++  if (why) return replyErr("guard", why);
++  if (!uiAtMainView() && !force) return replyErr("ui_busy", "return to the main view or pass force");
++  strncpy(s_req.a, file, sizeof(s_req.a) - 1);
++  s_req.a[sizeof(s_req.a) - 1] = '\0';
++  s_req.op = OP_SELECT;
++  s_req.force = force;
++  return finishMainOp(15000);
++}
++
++static int verbReload(const char** argv)
++{
++  bool force = strcmp(arg(argv, 3), "force") == 0;
++  const char* why = guardReason();
++  if (why) return replyErr("guard", why);
++  if (!uiAtMainView() && !force) return replyErr("ui_busy", "return to the main view or pass force");
++  s_req.op = OP_RELOAD;
++  return finishMainOp(15000);
++}
++
++static int verbSave()
++{
++  s_req.op = OP_SAVE;
++  return finishMainOp(15000);
++}
++
++static int verbScreen()
++{
++  s_req.op = OP_SCREEN;
++  return finishMainOp(10000);
++}
++
++static int verbKey(const char** argv)
++{
++  const char* name = arg(argv, 3);
++  long ms = 120;
++  if (argv[4] && argv[4][0] && (!argInt(argv, 4, &ms) || ms < 20 || ms > 3000))
++    return replyErr("bad_args", "key <name> [20..3000 ms]");
++  const AgentKey* key = nullptr;
++  for (const auto& k : s_keys) {
++    if (strcmp(k.name, name) == 0) key = &k;
++  }
++  if (!key) return replyErr("bad_key");
++  if (!(keysGetSupported() & (1u << key->key))) return replyErr("key_not_on_radio");
++  const char* why = guardReason();
++  if (why) return replyErr("guard", why);
++
++  s_vkUntil = time_get_ms() + ms;
++  s_vkMask = 1u << key->key;
++  sleep_ms(ms + 80);  // let the release be seen before the next key
++  s_vkMask = 0;
++  return replyOk();
++}
++
++static int verbRot(const char** argv)
++{
++  long steps = 0;
++  if (!argInt(argv, 3, &steps) || steps < -50 || steps > 50 || steps == 0)
++    return replyErr("bad_args", "rot <-50..50>");
++  const char* why = guardReason();
++  if (why) return replyErr("guard", why);
++  s_rotOffset = (int16_t)(s_rotOffset + steps);
++  sleep_ms(120);
++  return replyOk();
++}
++
++// crsf <hex>: first byte is the frame type, then the payload, as for
++// Lua crossfireTelemetryPush(type, {payload}).
++static int verbCrsf(const char** argv)
++{
++  const char* hex = arg(argv, 3);
++  size_t n = strlen(hex);
++  if (n < 2 || (n & 1) || n / 2 > sizeof(s_req.data)) return replyErr("bad_hex");
++  for (size_t i = 0; i < n / 2; i++) {
++    int hi = hexVal(hex[2 * i]), lo = hexVal(hex[2 * i + 1]);
++    if (hi < 0 || lo < 0) return replyErr("bad_hex");
++    s_req.data[i] = (uint8_t)(hi * 16 + lo);
++  }
++  s_req.len = (uint8_t)(n / 2);
++  uint8_t type = s_req.data[0];
++  // 0x2D to field 0 is the ExpressLRS status poll (read-only, as the ELRS Lua does it)
++  bool statusPoll = type == 0x2D && s_req.len >= 4 && s_req.data[3] == 0;
++  if ((type == 0x2D && !statusPoll) || type == COMMAND_ID) {  // parameter write / command
++    const char* why = guardReason();
++    if (why) return replyErr("guard", why);
++  }
++  // the output buffer holds one frame at a time: retry while busy
++  for (int attempt = 0; attempt < 20; attempt++) {
++    s_req.op = OP_CRSF;
++    if (!runInMain(1000)) return replyErr(s_req.result);
++    if (s_req.ok) return replyOk();
++    if (strcmp(s_req.result, "busy") != 0) return replyErr(s_req.result);
++    sleep_ms(10);
++  }
++  return replyErr("busy");
++}
++
++static int verbCrsfRx(const char** argv)
++{
++#if defined(LUA) && defined(COLORLCD)
++  long max = 16;
++  if (argv[3] && argv[3][0]) argInt(argv, 3, &max);
++  if (!s_crsfQueue) return replyErr("not_ready");
++  for (long count = 0; count < max; count++) {
++    uint8_t length = 0, data = 0;
++    if (!s_crsfQueue->probe(length) || s_crsfQueue->size() < length || length < 2) break;
++    s_crsfQueue->pop(length);  // length includes the length byte itself
++    objBegin();
++    jKey("f");
++    lineStr("\"");
++    for (uint8_t i = 1; i < length; i++) {
++      s_crsfQueue->pop(data);
++      linePrintf("%02x", data);
++    }
++    lineStr("\"");
++    objEnd();
++  }
++  return replyOk();
++#else
++  return replyErr("not_supported");
++#endif
++}
++
++/* ------------------------------------------------------------------ */
++/* Entry points                                                         */
++/* ------------------------------------------------------------------ */
++
++bool agentEchoEnabled() { return s_echo; }
++
++void agentReportOverflow(void (*putc)(uint8_t))
++{
++  s_putc = putc;
++  strcpy(s_id, "?");
++  s_txGaveUp = false;
++  replyErr("line_too_long");
++}
++
++int agentCliCommand(const char** argv, void (*putc)(uint8_t))
++{
++  s_putc = putc;
++  s_txGaveUp = false;
++  const char* id = arg(argv, 1);
++  const char* verb = arg(argv, 2);
++  if (!id[0] || strlen(id) >= sizeof(s_id)) {
++    strcpy(s_id, "?");
++    return replyErr("bad_id");
++  }
++  strcpy(s_id, id);
++
++  if (!strcmp(verb, "hello")) return verbHello();
++  if (!strcmp(verb, "echo")) return verbEcho(argv);
++  if (!strcmp(verb, "info")) return verbInfo();
++  if (!strcmp(verb, "values")) return verbValues();
++  if (!strcmp(verb, "sensors")) return verbSensors();
++  if (!strcmp(verb, "models")) return verbModels();
++  if (!strcmp(verb, "guard")) return verbGuard();
++  if (!strcmp(verb, "ls")) return verbLs(argv);
++  if (!strcmp(verb, "stat")) return verbStat(argv);
++  if (!strcmp(verb, "get")) return verbGet(argv);
++  if (!strcmp(verb, "put")) return verbPut(argv);
++  if (!strcmp(verb, "commit")) return verbCommit(argv);
++  if (!strcmp(verb, "rm")) return verbRm(argv);
++  if (!strcmp(verb, "mkdir")) return verbMkdir(argv);
++  if (!strcmp(verb, "select")) return verbSelect(argv);
++  if (!strcmp(verb, "reload")) return verbReload(argv);
++  if (!strcmp(verb, "save")) return verbSave();
++  if (!strcmp(verb, "screen")) return verbScreen();
++  if (!strcmp(verb, "key")) return verbKey(argv);
++  if (!strcmp(verb, "rot")) return verbRot(argv);
++  if (!strcmp(verb, "crsf")) return verbCrsf(argv);
++  if (!strcmp(verb, "crsfrx")) return verbCrsfRx(argv);
++  return replyErr("bad_verb", verb);
++}
+diff --git a/radio/src/agent/agent.h b/radio/src/agent/agent.h
+new file mode 100644
+index 0000000..38729b2
+--- /dev/null
++++ b/radio/src/agent/agent.h
+@@ -0,0 +1,41 @@
++/*
++ * EdgeTX agent mode
++ *
++ * A machine-readable command set on the USB serial CLI, so that a PC-side
++ * agent can read and change the radio while it keeps running and
++ * transmitting. See agent.cpp for the protocol.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#pragma once
++
++#include <stdint.h>
++
++#if defined(AGENT)
++
++#define AGENT_PROTOCOL_VERSION 1
++#define AGENT_VERSION "0.1.0"
++
++// CLI task: handles a line "ag <id> <verb> [args...]".
++int agentCliCommand(const char** argv, void (*putc)(uint8_t));
++
++// CLI task: false once a PC agent said hello (no echo, no prompt, no repeat).
++bool agentEchoEnabled();
++
++// CLI task: report a line that exceeded the CLI line buffer.
++void agentReportOverflow(void (*putc)(uint8_t));
++
++// Main (UI) task, called from perMain(): runs requests that must not run
++// concurrently with the UI, storage or Lua (model load, screenshot, CRSF push).
++void agentPerMain();
++
++// Key polling: bit mask of virtually pressed keys (1 << KEY_xxx).
++uint32_t agentVirtualKeys();
++
++// Rotary encoder polling: cumulative virtual encoder steps.
++int16_t agentRotaryOffset();
++
++#endif
+diff --git a/radio/src/bootloader/CMakeLists.txt b/radio/src/bootloader/CMakeLists.txt
+index cd1c38d..dba85d6 100644
+--- a/radio/src/bootloader/CMakeLists.txt
++++ b/radio/src/bootloader/CMakeLists.txt
+@@ -40,6 +40,7 @@ endif()
+ remove_definitions(-DDISK_CACHE)
+ remove_definitions(-DLUA)
+ remove_definitions(-DCLI)
++remove_definitions(-DAGENT)
+ remove_definitions(-DSEMIHOSTING)
+ remove_definitions(-DUSB_SERIAL)
+ 
+diff --git a/radio/src/cli.cpp b/radio/src/cli.cpp
+index e098a17..029b5af 100644
+--- a/radio/src/cli.cpp
++++ b/radio/src/cli.cpp
+@@ -46,6 +46,10 @@
+ 
+ #include "cli.h"
+ 
++#if defined(AGENT)
++#include "agent/agent.h"
++#endif
++
+ #include <ctype.h>
+ #include <malloc.h>
+ #include <new>
+@@ -56,10 +60,16 @@
+ #include "pdm_wav_recorder.h"
+ 
+ #define CLI_COMMAND_MAX_ARGS           8
++#if defined(AGENT)
++// agent mode sends base64 file chunks: longer lines and a larger receive buffer
++#define CLI_COMMAND_MAX_LEN            1024
++#define CLI_RX_BUFFER_SIZE             2048
++#else
+ #define CLI_COMMAND_MAX_LEN            256
+ 
+ // CLI receive buffer size
+ #define CLI_RX_BUFFER_SIZE 256
++#endif
+ 
+ #define CLI_PRINT_BUFFER_SIZE 128
+ 
+@@ -1845,7 +1855,17 @@ int cliResetGT911(const char** argv)
+ }
+ #endif
+ 
++#if defined(AGENT)
++int cliAgent(const char ** argv)
++{
++  return agentCliCommand(argv, cliSerialPutc);
++}
++#endif
++
+ const CliCommand cliCommands[] = {
++#if defined(AGENT)
++  { "ag", cliAgent, "<id> <verb> [<args>] (agent mode)" },
++#endif
+   { "beep", cliBeep, "[<frequency>] [<duration>]" },
+   { "ls", cliLs, "<directory>" },
+   { "read", cliRead, "<filename>" },
+@@ -1949,7 +1969,12 @@ static int cliExecLine(char * line)
+ 
+ static void cliTask()
+ {
++#if defined(AGENT)
++  static char line[CLI_COMMAND_MAX_LEN+1];  // large: keep it off the task stack
++  bool overflow = false;
++#else
+   char line[CLI_COMMAND_MAX_LEN+1];
++#endif
+   int pos = 0;
+ 
+   cliPrompt();
+@@ -1993,6 +2018,20 @@ static void cliTask()
+       break;
+ 
+     case CHAR_LF:
++#if defined(AGENT)
++      // agent session: no echo, no prompt, never repeat the last command
++      if (!agentEchoEnabled()) {
++        line[pos] = '\0';
++        if (overflow)
++          agentReportOverflow(cliSerialPutc);
++        else if (pos > 0)
++          cliExecLine(line);
++        pos = 0;
++        overflow = false;
++        break;
++      }
++      overflow = false;
++#endif
+       // enter
+       cliSerialCrlf();
+       line[pos] = '\0';
+@@ -2012,8 +2051,16 @@ static void cliTask()
+     default:
+       if (isascii(c) && pos < CLI_COMMAND_MAX_LEN) {
+         line[pos++] = c;
++#if defined(AGENT)
++        if (agentEchoEnabled())
++#endif
+         cliSerialPutc(c);
+       }
++#if defined(AGENT)
++      else if (pos >= CLI_COMMAND_MAX_LEN) {
++        overflow = true;
++      }
++#endif
+       break;
+     }
+   }
+diff --git a/radio/src/gui/colorlcd/LvglWrapper.cpp b/radio/src/gui/colorlcd/LvglWrapper.cpp
+index f169abd..ae9013e 100644
+--- a/radio/src/gui/colorlcd/LvglWrapper.cpp
++++ b/radio/src/gui/colorlcd/LvglWrapper.cpp
+@@ -20,6 +20,10 @@
+  */
+ 
+ #include "edgetx.h"
++
++#if defined(AGENT)
++#include "agent/agent.h"
++#endif
+ #include "hal/rotary_encoder.h"
+ #include "os/time.h"
+ 
+@@ -261,6 +265,9 @@ static void rotaryDriverRead(lv_indev_drv_t *drv, lv_indev_data_t *data)
+   static uint32_t lastDt = 0;
+ 
+   rotenc_t newPos = rotaryEncoderGetValue();
++#if defined(AGENT)
++  newPos += agentRotaryOffset();
++#endif
+   rotenc_t diff = newPos - prevPos;
+ 
+   data->enc_diff = (int16_t)diff;
+diff --git a/radio/src/keys.cpp b/radio/src/keys.cpp
+index af4a93f..43d872f 100644
+--- a/radio/src/keys.cpp
++++ b/radio/src/keys.cpp
+@@ -20,6 +20,10 @@
+  */
+ #include "keys.h"
+ 
++#if defined(AGENT)
++#include "agent/agent.h"
++#endif
++
+ #include "edgetx_helpers.h"
+ #include "definitions.h"
+ 
+@@ -478,6 +482,9 @@ bool keysPollingCycle()
+   uint32_t trims_input;
+   pollKeys();
+   uint32_t keys_input = readKeys();
++#if defined(AGENT)
++  keys_input |= agentVirtualKeys();
++#endif
+ 
+ #if defined(USE_HATS_AS_KEYS)
+   transpose_trims(&keys_input);
+diff --git a/radio/src/main.cpp b/radio/src/main.cpp
+index cd29db6..8d26827 100644
+--- a/radio/src/main.cpp
++++ b/radio/src/main.cpp
+@@ -26,6 +26,10 @@
+ #include "hal/audio_driver.h"
+ 
+ #include "edgetx.h"
++
++#if defined(AGENT)
++#include "agent/agent.h"
++#endif
+ #include "lua/lua_states.h"
+ 
+ #if defined(COLORLCD)
+@@ -496,6 +500,10 @@ void perMain()
+ 
+   checkTrainerSettings();
+   periodicTick();
++
++#if defined(AGENT)
++  agentPerMain();
++#endif
+   DEBUG_TIMER_STOP(debugTimerPerMain1);
+ 
+   if (mainRequestFlags & (1u << REQUEST_FLIGHT_RESET)) {
+diff --git a/radio/src/targets/common/arm/CMakeLists.txt b/radio/src/targets/common/arm/CMakeLists.txt
+index 2bb691f..7e97e7e 100644
+--- a/radio/src/targets/common/arm/CMakeLists.txt
++++ b/radio/src/targets/common/arm/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(TIMERS 3 CACHE STRING "Timers count (2 or 3)")
+ set_property(CACHE TIMERS PROPERTY STRINGS 2 3)
+ option(CLI "Command Line Interface" OFF)
++option(AGENT "Agent mode: machine-readable commands on the USB serial CLI (needs CLI)" OFF)
+ option(ENABLE_SERIAL_PASSTHROUGH "Enable serial passthrough" OFF)
+ option(DEBUG "Debug mode" OFF)
+ option(LOG_TELEMETRY "Telemetry Logs on SD card" OFF)
+@@ -169,6 +170,11 @@ if(CLI)
+   set(FIRMWARE_SRC ${FIRMWARE_SRC} cli.cpp)
+ endif()
+ 
++if(AGENT AND CLI)
++  add_definitions(-DAGENT)
++  set(FIRMWARE_SRC ${FIRMWARE_SRC} agent/agent.cpp)
++endif()
++
+ if(CLI OR DEBUG)
+   set(SRC ${SRC} dump.cpp)
+ endif()
